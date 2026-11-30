@@ -24,18 +24,7 @@ Las fotos que marcas como "conservar" se recuerdan en el dispositivo, así que n
  
 - Solo necesita permiso de acceso a las **fotos** (imágenes). No toca vídeos ni audio.
 - La app no se conecta a internet ni envía tus fotos a ningún sitio: todo ocurre en tu móvil.
-- En Android 14 o superior, si concedes acceso solo a algunas fotos, solo verás esas. Concede acceso a todas para limpiar la galería completa.
-- En iPhone, las fotos eliminadas van a "Eliminados recientemente" durante 30 días.
-## Tecnología
- 
-Hecha con Flutter. Usa los paquetes `photo_manager` y `photo_manager_image_provider` para acceder a la galería y `shared_preferences` para recordar las fotos conservadas. El código está en `lib/main.dart`.
- 
-## Obtener el APK de Android sin instalar Flutter
- 
-1. Crea un repositorio nuevo en GitHub (puede ser privado).
-2. Sube el contenido de esta carpeta (incluida `.github/`).
-3. Ve a la pestaña **Actions** y espera a que termine "Build APK" (unos 5-8 min).
-4. Descarga `app-release.apk` desde **Releases** (o desde los artefactos del workflow).
-5. Cópialo al móvil, ábrelo y permite instalar desde orígenes desconocidos.
-Cada vez que hagas push a `main` se genera un APK nuevo. El APK está firmado con la clave de depuración, así que sirve para uso personal pero no para publicarlo en Play Store.
- 
+
+
+
+
