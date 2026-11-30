@@ -65,7 +65,14 @@ class _CleanerPageState extends State<CleanerPage> {
       loading = true;
       denied = false;
     });
-    final perm = await PhotoManager.requestPermissionExtend();
+    final perm = await PhotoManager.requestPermissionExtend(
+      requestOption: const PermissionRequestOption(
+        androidPermission: AndroidPermission(
+          type: RequestType.image,
+          mediaLocation: false,
+        ),
+      ),
+    );
     if (!perm.hasAccess) {
       setState(() {
         loading = false;
