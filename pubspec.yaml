@@ -1,0 +1,17 @@
+name: swipe_cleaner
+description: Limpia tu galería deslizando fotos al estilo Tinder.
+publish_to: "none"
+version: 1.0.0
+
+environment:
+  sdk: ">=3.3.0 <4.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  photo_manager: ^3.6.0
+  photo_manager_image_provider: ^2.2.0
+  shared_preferences: ^2.3.0
+
+flutter:
+  uses-material-design: true
