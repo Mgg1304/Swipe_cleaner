@@ -7,6 +7,31 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 void main() => runApp(const SwipeCleanerApp());
 
+const _monthNames = [
+  'Enero',
+  'Febrero',
+  'Marzo',
+  'Abril',
+  'Mayo',
+  'Junio',
+  'Julio',
+  'Agosto',
+  'Septiembre',
+  'Octubre',
+  'Noviembre',
+  'Diciembre',
+];
+
+String _monthKey(AssetEntity a) {
+  final d = a.createDateTime;
+  return '${d.year}-${d.month.toString().padLeft(2, '0')}';
+}
+
+String _monthLabel(String key) {
+  final p = key.split('-');
+  return '${_monthNames[int.parse(p[1]) - 1]} ${p[0]}';
+}
+
 class SwipeCleanerApp extends StatelessWidget {
   const SwipeCleanerApp({super.key});
 
@@ -25,10 +50,12 @@ class SwipeCleanerApp extends StatelessWidget {
   }
 }
 
+/// Decisión tomada sobre una foto, con su estado anterior para poder deshacerla.
 class _Decision {
-  _Decision(this.asset, this.delete);
+  _Decision(this.asset, this.wasKept, this.wasQueued);
   final AssetEntity asset;
-  final bool delete;
+  final bool wasKept;
+  final bool wasQueued;
 }
 
 class CleanerPage extends StatefulWidget {
@@ -42,12 +69,23 @@ class _CleanerPageState extends State<CleanerPage> {
   static const _threshold = 110.0;
   static const _keptKey = 'kept_ids';
 
-  List<AssetEntity> photos = [];
-  final Set<String> kept = {};
-  final List<AssetEntity> toDelete = [];
-  final List<_Decision> history = [];
+  // Toda la galería, ordenada de más reciente a más antigua, y agrupada por mes.
+  List<AssetEntity> allPhotos = [];
+  Map<String, List<AssetEntity>> groups = {};
+  List<String> monthKeys = [];
 
+  // Estado global (se mantiene al cambiar de mes o de modo).
+  final Set<String> kept = {}; // fotos conservadas
+  final Map<String, AssetEntity> toDelete = {}; // marcadas para eliminar
+  bool includeKept = false; // incluir fotos ya revisadas al empezar una revisión
+
+  // Estado de la revisión en curso.
+  bool reviewing = false;
+  String? month; // null + reviewing = todas las fotos
+  List<AssetEntity> photos = [];
+  final List<_Decision> history = [];
   int index = 0;
+
   Offset drag = Offset.zero;
   Duration dur = Duration.zero;
   bool busy = false;
@@ -92,20 +130,77 @@ class _CleanerPageState extends State<CleanerPage> {
     var all = <AssetEntity>[];
     if (albums.isNotEmpty) {
       final total = await albums.first.assetCountAsync;
-      all = await albums.first.getAssetListRange(start: 0, end: total);
+      all = List.of(await albums.first.getAssetListRange(start: 0, end: total));
     }
+    all.sort((a, b) => b.createDateTime.compareTo(a.createDateTime));
     setState(() {
-      photos = all.where((a) => !kept.contains(a.id)).toList();
+      allPhotos = all;
+      toDelete.clear();
+      reviewing = false;
+      month = null;
+      photos = [];
       index = 0;
       history.clear();
-      toDelete.clear();
+      _regroup();
       loading = false;
     });
+  }
+
+  void _regroup() {
+    final map = <String, List<AssetEntity>>{};
+    for (final a in allPhotos) {
+      (map[_monthKey(a)] ??= []).add(a);
+    }
+    groups = map;
+    monthKeys = map.keys.toList()..sort((a, b) => b.compareTo(a));
+  }
+
+  /// Foto aún sin revisar: ni conservada ni marcada para eliminar.
+  bool _isPending(AssetEntity a) =>
+      !kept.contains(a.id) && !toDelete.containsKey(a.id);
+
+  /// Fotos que se revisarán al abrir [key] (un mes) o todas si es null.
+  List<AssetEntity> _scope(String? key) {
+    final base = key == null ? allPhotos : (groups[key] ?? const <AssetEntity>[]);
+    return includeKept ? List.of(base) : base.where(_isPending).toList();
   }
 
   Future<void> _saveKept() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setStringList(_keptKey, kept.toList());
+  }
+
+  void _open(String? key) {
+    final list = _scope(key);
+    if (list.isEmpty) {
+      final msg = includeKept
+          ? 'No hay fotos que revisar.'
+          : 'Ya está todo revisado. Activa «Incluir fotos ya revisadas» para volver a verlas.';
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+      return;
+    }
+    setState(() {
+      reviewing = true;
+      month = key;
+      photos = list;
+      index = 0;
+      history.clear();
+      drag = Offset.zero;
+      dur = Duration.zero;
+    });
+  }
+
+  void _backToHome() {
+    if (busy) return;
+    setState(() {
+      reviewing = false;
+      month = null;
+      photos = [];
+      index = 0;
+      history.clear();
+      drag = Offset.zero;
+      dur = Duration.zero;
+    });
   }
 
   Future<void> _decide(bool delete) async {
@@ -117,13 +212,17 @@ class _CleanerPageState extends State<CleanerPage> {
     });
     await Future.delayed(const Duration(milliseconds: 220));
     final asset = photos[index];
-    history.add(_Decision(asset, delete));
+    history.add(
+      _Decision(asset, kept.contains(asset.id), toDelete.containsKey(asset.id)),
+    );
     if (delete) {
-      toDelete.add(asset);
+      kept.remove(asset.id);
+      toDelete[asset.id] = asset;
     } else {
+      toDelete.remove(asset.id);
       kept.add(asset.id);
-      _saveKept();
     }
+    _saveKept();
     setState(() {
       dur = Duration.zero;
       drag = Offset.zero;
@@ -135,12 +234,12 @@ class _CleanerPageState extends State<CleanerPage> {
   void _undo() {
     if (busy || history.isEmpty) return;
     final last = history.removeLast();
-    if (last.delete) {
-      toDelete.remove(last.asset);
-    } else {
-      kept.remove(last.asset.id);
-      _saveKept();
-    }
+    final id = last.asset.id;
+    kept.remove(id);
+    toDelete.remove(id);
+    if (last.wasKept) kept.add(id);
+    if (last.wasQueued) toDelete[id] = last.asset;
+    _saveKept();
     setState(() {
       index--;
       drag = Offset.zero;
@@ -148,16 +247,22 @@ class _CleanerPageState extends State<CleanerPage> {
   }
 
   Future<void> _confirmDelete() async {
-    final ids = toDelete.map((a) => a.id).toList();
+    final ids = toDelete.keys.toList();
     if (ids.isEmpty) return;
     final deleted = (await PhotoManager.editor.deleteWithIds(ids)).toSet();
     if (deleted.isEmpty) return; // el usuario canceló el diálogo del sistema
+    final removedBefore =
+        photos.take(index).where((a) => deleted.contains(a.id)).length;
     setState(() {
+      allPhotos.removeWhere((a) => deleted.contains(a.id));
+      toDelete.removeWhere((id, _) => deleted.contains(id));
+      kept.removeAll(deleted);
       photos.removeWhere((a) => deleted.contains(a.id));
-      toDelete.removeWhere((a) => deleted.contains(a.id));
-      history.removeWhere((d) => d.delete && deleted.contains(d.asset.id));
-      index = (index - deleted.length).clamp(0, photos.length);
+      history.removeWhere((d) => deleted.contains(d.asset.id));
+      index = (index - removedBefore).clamp(0, photos.length);
+      _regroup();
     });
+    _saveKept();
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('${deleted.length} fotos eliminadas')),
@@ -169,49 +274,182 @@ class _CleanerPageState extends State<CleanerPage> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('Swipe Cleaner'),
-        centerTitle: true,
-        actions: [
-          if (!loading && !denied)
-            Padding(
-              padding: const EdgeInsets.only(right: 16),
-              child: Center(
-                child: Text('${math.max(0, photos.length - index)} restantes'),
+    final title = !reviewing
+        ? 'Swipe Cleaner'
+        : (month == null ? 'Todas las fotos' : _monthLabel(month!));
+    return PopScope(
+      canPop: !reviewing,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _backToHome();
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          leading: reviewing
+              ? IconButton(
+                  icon: const Icon(Icons.arrow_back),
+                  onPressed: _backToHome,
+                )
+              : null,
+          title: Text(title),
+          centerTitle: true,
+          actions: [
+            if (reviewing && !loading && !denied)
+              Padding(
+                padding: const EdgeInsets.only(right: 16),
+                child: Center(
+                  child:
+                      Text('${math.max(0, photos.length - index)} restantes'),
+                ),
               ),
-            ),
-        ],
+          ],
+        ),
+        body: SafeArea(child: _body()),
       ),
-      body: SafeArea(child: _body()),
     );
   }
 
   Widget _body() {
     if (loading) return const Center(child: CircularProgressIndicator());
-    if (denied) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(32),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Text(
-                'Necesito acceso a tus fotos para poder limpiarlas.',
-                textAlign: TextAlign.center,
-              ),
-              const SizedBox(height: 16),
-              FilledButton(
-                onPressed: PhotoManager.openSetting,
-                child: const Text('Abrir ajustes'),
-              ),
-              TextButton(onPressed: _load, child: const Text('Reintentar')),
-            ],
-          ),
+    if (denied) return _deniedView();
+    return reviewing ? _swipeView() : _homeView();
+  }
+
+  Widget _deniedView() {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(32),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Text(
+              'Necesito acceso a tus fotos para poder limpiarlas.',
+              textAlign: TextAlign.center,
+            ),
+            const SizedBox(height: 16),
+            FilledButton(
+              onPressed: PhotoManager.openSetting,
+              child: const Text('Abrir ajustes'),
+            ),
+            TextButton(onPressed: _load, child: const Text('Reintentar')),
+          ],
         ),
+      ),
+    );
+  }
+
+  // ---- Pantalla de inicio: todas las fotos o un mes
+
+  Widget _homeView() {
+    if (allPhotos.isEmpty) {
+      return Column(
+        children: [
+          const Expanded(
+            child: Center(child: Text('No hay fotos en la galería')),
+          ),
+          _deleteBar(),
+        ],
       );
     }
+    final count = _scope(null).length;
+    return Column(
+      children: [
+        Expanded(
+          child: ListView.builder(
+            itemCount: monthKeys.length + 1,
+            itemBuilder: (context, i) {
+              if (i == 0) return _homeHeader(count);
+              final key = monthKeys[i - 1];
+              final base = groups[key]!;
+              final pending = base.where(_isPending).length;
+              final keptCount = base.where((a) => kept.contains(a.id)).length;
+              final parts = <String>[
+                if (pending > 0) '$pending por revisar' else 'Revisado',
+                if (keptCount > 0) '$keptCount conservadas',
+              ];
+              return ListTile(
+                leading: ClipRRect(
+                  borderRadius: BorderRadius.circular(10),
+                  child: SizedBox(
+                    width: 56,
+                    height: 56,
+                    child: AssetEntityImage(
+                      base.first,
+                      isOriginal: false,
+                      thumbnailSize: const ThumbnailSize.square(150),
+                      fit: BoxFit.cover,
+                    ),
+                  ),
+                ),
+                title: Text(_monthLabel(key)),
+                subtitle: Text(parts.join(' · ')),
+                trailing: pending == 0
+                    ? const Icon(Icons.check_circle, color: Colors.greenAccent)
+                    : const Icon(Icons.chevron_right),
+                onTap: () => _open(key),
+              );
+            },
+          ),
+        ),
+        _deleteBar(),
+        const SizedBox(height: 8),
+      ],
+    );
+  }
 
+  Widget _homeHeader(int count) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          FilledButton.icon(
+            style: FilledButton.styleFrom(
+              minimumSize: const Size.fromHeight(52),
+            ),
+            onPressed: () => _open(null),
+            icon: const Icon(Icons.swipe),
+            label: Text('Revisar todas las fotos ($count)'),
+          ),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Incluir fotos ya revisadas'),
+            subtitle: const Text(
+              'Para volver a ver las que conservaste y cambiar de opinión',
+            ),
+            value: includeKept,
+            onChanged: (v) => setState(() => includeKept = v),
+          ),
+          Padding(
+            padding: const EdgeInsets.only(top: 4, bottom: 4),
+            child: Text(
+              'O elige un mes',
+              style: Theme.of(context).textTheme.titleSmall,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _deleteBar() {
+    if (toDelete.isEmpty) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
+      child: FilledButton.icon(
+        style: FilledButton.styleFrom(
+          backgroundColor: Colors.red.shade700,
+          minimumSize: const Size.fromHeight(48),
+        ),
+        onPressed: _confirmDelete,
+        icon: const Icon(Icons.delete_forever),
+        label: Text('Eliminar ${toDelete.length} fotos del móvil'),
+      ),
+    );
+  }
+
+  // ---- Pantalla de swipe
+
+  Widget _swipeView() {
     final finished = index >= photos.length;
     return Column(
       children: [
@@ -233,19 +471,7 @@ class _CleanerPageState extends State<CleanerPage> {
                   ),
                 ),
         ),
-        if (toDelete.isNotEmpty)
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16),
-            child: FilledButton.icon(
-              style: FilledButton.styleFrom(
-                backgroundColor: Colors.red.shade700,
-                minimumSize: const Size.fromHeight(48),
-              ),
-              onPressed: _confirmDelete,
-              icon: const Icon(Icons.delete_forever),
-              label: Text('Eliminar ${toDelete.length} fotos del móvil'),
-            ),
-          ),
+        _deleteBar(),
         Padding(
           padding: const EdgeInsets.symmetric(vertical: 16),
           child: Row(
@@ -274,8 +500,11 @@ class _CleanerPageState extends State<CleanerPage> {
             const Icon(Icons.check_circle, size: 72, color: Colors.greenAccent),
             const SizedBox(height: 16),
             Text(
-              photos.isEmpty ? 'No hay fotos que revisar' : '¡Has revisado todo!',
+              month == null
+                  ? '¡Has revisado todas las fotos!'
+                  : '¡Has revisado ${_monthLabel(month!)}!',
               style: Theme.of(context).textTheme.titleLarge,
+              textAlign: TextAlign.center,
             ),
             const SizedBox(height: 8),
             Text(
@@ -283,6 +512,11 @@ class _CleanerPageState extends State<CleanerPage> {
                   ? 'No hay fotos pendientes de eliminar.'
                   : '${toDelete.length} fotos pendientes de eliminar.',
               textAlign: TextAlign.center,
+            ),
+            const SizedBox(height: 24),
+            FilledButton.tonal(
+              onPressed: _backToHome,
+              child: const Text('Volver al inicio'),
             ),
           ],
         ),
@@ -293,6 +527,7 @@ class _CleanerPageState extends State<CleanerPage> {
   Widget _topCard(AssetEntity asset) {
     final progress = (drag.dx.abs() / _threshold).clamp(0.0, 1.0);
     final deleting = drag.dx < 0;
+    final badge = _statusBadge(asset);
 
     return GestureDetector(
       onPanStart: (_) => setState(() => dur = Duration.zero),
@@ -312,14 +547,20 @@ class _CleanerPageState extends State<CleanerPage> {
       child: AnimatedContainer(
         duration: dur,
         curve: Curves.easeOut,
-        transform: Matrix4.identity()
-          ..translate(drag.dx, drag.dy)
+        transform: Matrix4.translationValues(drag.dx, drag.dy, 0)
           ..rotateZ(drag.dx / 1200),
         transformAlignment: Alignment.bottomCenter,
         child: Stack(
           fit: StackFit.expand,
           children: [
             _photoCard(asset),
+            if (badge != null)
+              Positioned(
+                bottom: 16,
+                left: 0,
+                right: 0,
+                child: Center(child: badge),
+              ),
             Positioned(
               top: 24,
               left: deleting ? null : 20,
@@ -334,6 +575,30 @@ class _CleanerPageState extends State<CleanerPage> {
             ),
           ],
         ),
+      ),
+    );
+  }
+
+  /// Etiqueta que indica el estado previo de la foto (solo si ya se revisó).
+  Widget? _statusBadge(AssetEntity a) {
+    if (kept.contains(a.id)) return _chip('Conservada', Colors.greenAccent);
+    if (toDelete.containsKey(a.id)) {
+      return _chip('Marcada para eliminar', Colors.redAccent);
+    }
+    return null;
+  }
+
+  Widget _chip(String text, Color color) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+      decoration: BoxDecoration(
+        color: Colors.black87,
+        border: Border.all(color: color),
+        borderRadius: BorderRadius.circular(20),
+      ),
+      child: Text(
+        text,
+        style: TextStyle(color: color, fontWeight: FontWeight.w600),
       ),
     );
   }
