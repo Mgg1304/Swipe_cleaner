@@ -32,6 +32,15 @@ String _monthLabel(String key) {
   return '${_monthNames[int.parse(p[1]) - 1]} ${p[0]}';
 }
 
+const _order = OrderOption(type: OrderOptionType.createDate, asc: false);
+
+FilterOptionGroup _allFilter() => FilterOptionGroup(orders: [_order]);
+
+FilterOptionGroup _rangeFilter(DateTime min, DateTime max) => FilterOptionGroup(
+      orders: [_order],
+      createTimeCond: DateTimeCond(min: min, max: max),
+    );
+
 class SwipeCleanerApp extends StatelessWidget {
   const SwipeCleanerApp({super.key});
 
@@ -67,25 +76,42 @@ class CleanerPage extends StatefulWidget {
 
 class _CleanerPageState extends State<CleanerPage> {
   static const _threshold = 110.0;
-  static const _keptKey = 'kept_ids';
+  static const _keptKey = 'kept_v2'; // entradas "yyyy-MM|id"
+  static const _legacyKey = 'kept_ids'; // ids guardados sin mes (versión anterior)
+  static const _pageSize = 100; // fotos que se cargan cada vez en "Todas"
+  static const _prefetchAt = 50; // cuando quedan estas, se cargan las siguientes
 
-  // Toda la galería, ordenada de más reciente a más antigua, y agrupada por mes.
-  List<AssetEntity> allPhotos = [];
-  Map<String, List<AssetEntity>> groups = {};
+  // Galería
+  AssetPathEntity? allPath;
+  int totalAll = 0;
+
+  // Meses: solo se conoce cuántas fotos tiene cada uno; las fotos de un mes
+  // se cargan al entrar en él y se guardan en caché.
   List<String> monthKeys = [];
+  final Map<String, int> monthCounts = {};
+  final Map<String, List<AssetEntity>> monthCache = {};
+  bool monthsLoading = false;
 
   // Estado global (se mantiene al cambiar de mes o de modo).
-  final Set<String> kept = {}; // fotos conservadas
+  final Map<String, String> kept = {}; // id de foto conservada -> mes ('' si aún no se sabe)
   final Map<String, AssetEntity> toDelete = {}; // marcadas para eliminar
   bool includeKept = false; // incluir fotos ya revisadas al empezar una revisión
   bool byMonth = true; // modo de la pantalla de inicio: mes a mes o todas
 
-  // Estado de la revisión en curso.
+  // Revisión en curso.
   bool reviewing = false;
+  bool loadingReview = false;
   String? month; // null + reviewing = todas las fotos
   List<AssetEntity> photos = [];
   final List<_Decision> history = [];
   int index = 0;
+  int _openToken = 0; // invalida cargas en curso al salir o cambiar de revisión
+
+  // Carga por páginas del modo "Todas".
+  int allOffset = 0;
+  final Set<String> rawLoadedIds = {};
+  bool allExhausted = false;
+  bool loadingMore = false;
 
   Offset drag = Offset.zero;
   Duration dur = Duration.zero;
@@ -120,81 +146,304 @@ class _CleanerPageState extends State<CleanerPage> {
       return;
     }
     final prefs = await SharedPreferences.getInstance();
-    kept
-      ..clear()
-      ..addAll(prefs.getStringList(_keptKey) ?? []);
+    kept.clear();
+    for (final id in prefs.getStringList(_legacyKey) ?? <String>[]) {
+      kept[id] = '';
+    }
+    for (final e in prefs.getStringList(_keptKey) ?? <String>[]) {
+      final i = e.indexOf('|');
+      if (i > 0) kept[e.substring(i + 1)] = e.substring(0, i);
+    }
 
     final albums = await PhotoManager.getAssetPathList(
       type: RequestType.image,
       onlyAll: true,
+      filterOption: _allFilter(),
     );
-    var all = <AssetEntity>[];
-    if (albums.isNotEmpty) {
-      final total = await albums.first.assetCountAsync;
-      all = List.of(await albums.first.getAssetListRange(start: 0, end: total));
-    }
-    all.sort((a, b) => b.createDateTime.compareTo(a.createDateTime));
+    final path = albums.isEmpty ? null : albums.first;
+    final total = path == null ? 0 : await path.assetCountAsync;
     setState(() {
-      allPhotos = all;
+      allPath = path;
+      totalAll = total;
       toDelete.clear();
+      monthCache.clear();
+      monthKeys = [];
+      monthCounts.clear();
       reviewing = false;
+      loadingReview = false;
       month = null;
       photos = [];
       index = 0;
       history.clear();
-      _regroup();
+      _openToken++;
       loading = false;
     });
+    _migrateLegacy(); // en segundo plano
+    _loadMonths(); // en segundo plano
   }
 
-  void _regroup() {
-    final map = <String, List<AssetEntity>>{};
-    for (final a in allPhotos) {
-      (map[_monthKey(a)] ??= []).add(a);
+  Future<int> _count(DateTime min, DateTime max) async {
+    final paths = await PhotoManager.getAssetPathList(
+      type: RequestType.image,
+      onlyAll: true,
+      filterOption: _rangeFilter(min, max),
+    );
+    if (paths.isEmpty) return 0;
+    return paths.first.assetCountAsync;
+  }
+
+  /// Averigua qué meses tienen fotos y cuántas, sin cargar las fotos.
+  Future<void> _loadMonths() async {
+    final path = allPath;
+    if (path == null || totalAll == 0) {
+      if (mounted) setState(() => monthsLoading = false);
+      return;
     }
-    groups = map;
-    monthKeys = map.keys.toList()..sort((a, b) => b.compareTo(a));
+    setState(() => monthsLoading = true);
+    const ms = Duration(milliseconds: 1);
+    try {
+      final newest =
+          (await path.getAssetListRange(start: 0, end: 1)).first.createDateTime;
+      final oldest = (await path.getAssetListRange(
+        start: totalAll - 1,
+        end: totalAll,
+      ))
+          .first
+          .createDateTime;
+      final firstYear = math.min(oldest.year, newest.year);
+      final lastYear = math.max(DateTime.now().year, newest.year);
+
+      // 1) años con fotos
+      final years = <int>[
+        for (var y = firstYear; y <= lastYear; y++) y,
+      ];
+      final yearCounts = await Future.wait(
+        years.map((y) => _count(DateTime(y), DateTime(y + 1).subtract(ms))),
+      );
+      final activeYears = <int>[
+        for (var i = 0; i < years.length; i++)
+          if (yearCounts[i] > 0) years[i],
+      ];
+
+      // 2) meses con fotos dentro de esos años
+      final entries = await Future.wait([
+        for (final y in activeYears)
+          for (var m = 1; m <= 12; m++)
+            _count(DateTime(y, m), DateTime(y, m + 1).subtract(ms)).then(
+              (c) => MapEntry('$y-${m.toString().padLeft(2, '0')}', c),
+            ),
+      ]);
+      final counts = <String, int>{
+        for (final e in entries)
+          if (e.value > 0) e.key: e.value,
+      };
+      if (!mounted) return;
+      setState(() {
+        monthCounts
+          ..clear()
+          ..addAll(counts);
+        monthKeys = counts.keys.toList()..sort((a, b) => b.compareTo(a));
+        monthsLoading = false;
+      });
+    } catch (_) {
+      if (mounted) setState(() => monthsLoading = false);
+    }
+  }
+
+  /// Carga todas las fotos de un mes (solo al entrar en él).
+  Future<List<AssetEntity>> _fetchMonth(String key) async {
+    final p = key.split('-');
+    final y = int.parse(p[0]);
+    final m = int.parse(p[1]);
+    final paths = await PhotoManager.getAssetPathList(
+      type: RequestType.image,
+      onlyAll: true,
+      filterOption: _rangeFilter(
+        DateTime(y, m),
+        DateTime(y, m + 1).subtract(const Duration(milliseconds: 1)),
+      ),
+    );
+    if (paths.isEmpty) return [];
+    final total = await paths.first.assetCountAsync;
+    final list = List.of(
+      await paths.first.getAssetListRange(start: 0, end: total),
+    );
+    list.sort((a, b) => b.createDateTime.compareTo(a.createDateTime));
+    return list;
   }
 
   /// Foto aún sin revisar: ni conservada ni marcada para eliminar.
   bool _isPending(AssetEntity a) =>
-      !kept.contains(a.id) && !toDelete.containsKey(a.id);
-
-  /// Fotos que se revisarán al abrir [key] (un mes) o todas si es null.
-  List<AssetEntity> _scope(String? key) {
-    final base = key == null ? allPhotos : (groups[key] ?? const <AssetEntity>[]);
-    return includeKept ? List.of(base) : base.where(_isPending).toList();
-  }
+      !kept.containsKey(a.id) && !toDelete.containsKey(a.id);
 
   Future<void> _saveKept() async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setStringList(_keptKey, kept.toList());
+    await prefs.setStringList(
+      _keptKey,
+      [
+        for (final e in kept.entries)
+          if (e.value.isNotEmpty) '${e.value}|${e.key}',
+      ],
+    );
+    await prefs.setStringList(
+      _legacyKey,
+      [
+        for (final e in kept.entries)
+          if (e.value.isEmpty) e.key,
+      ],
+    );
   }
 
-  void _open(String? key) {
-    final list = _scope(key);
-    if (list.isEmpty) {
-      final msg = includeKept
-          ? 'No hay fotos que revisar.'
-          : 'Ya está todo revisado. Activa «Incluir fotos ya revisadas» para volver a verlas.';
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+  /// Averigua el mes de las fotos conservadas en versiones anteriores
+  /// (que solo guardaban el id) para poder contarlas por mes.
+  Future<void> _migrateLegacy() async {
+    final ids = [
+      for (final e in kept.entries)
+        if (e.value.isEmpty) e.key,
+    ];
+    if (ids.isEmpty) return;
+    for (var i = 0; i < ids.length; i += 25) {
+      final chunk = ids.sublist(i, math.min(i + 25, ids.length));
+      final assets = await Future.wait(
+        chunk.map((id) => AssetEntity.fromId(id)),
+      );
+      if (!mounted) return;
+      setState(() {
+        for (var j = 0; j < chunk.length; j++) {
+          final a = assets[j];
+          if (a != null && kept.containsKey(chunk[j])) {
+            kept[chunk[j]] = _monthKey(a);
+          }
+        }
+      });
+    }
+    _saveKept();
+  }
+
+  /// Al cargar un mes: completa el mes de fotos antiguas y descarta
+  /// conservadas que ya no existen en la galería.
+  void _reconcileMonth(String key, List<AssetEntity> list) {
+    final ids = list.map((a) => a.id).toSet();
+    var changed = false;
+    if (list.length == (monthCounts[key] ?? -1)) {
+      kept.removeWhere((id, m) {
+        final gone = m == key && !ids.contains(id);
+        if (gone) changed = true;
+        return gone;
+      });
+    }
+    for (final a in list) {
+      if (kept[a.id] == '') {
+        kept[a.id] = key;
+        changed = true;
+      }
+    }
+    if (changed) _saveKept();
+  }
+
+  void _noPhotosMessage() {
+    final msg = includeKept
+        ? 'No hay fotos que revisar.'
+        : 'Ya está todo revisado. Activa «Incluir fotos ya revisadas» para volver a verlas.';
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  void _startReview(String? key) {
+    reviewing = true;
+    loadingReview = true;
+    month = key;
+    photos = [];
+    index = 0;
+    history.clear();
+    drag = Offset.zero;
+    dur = Duration.zero;
+  }
+
+  Future<void> _openMonth(String key) async {
+    final token = ++_openToken;
+    final cached = monthCache[key];
+    setState(() {
+      _startReview(key);
+      loadingReview = cached == null;
+    });
+    final list = cached ?? await _fetchMonth(key);
+    if (token != _openToken || !mounted) return;
+    monthCache[key] = list;
+    _reconcileMonth(key, list);
+    final scope =
+        includeKept ? List.of(list) : list.where(_isPending).toList();
+    if (scope.isEmpty) {
+      _noPhotosMessage();
+      _backToHome();
       return;
     }
     setState(() {
-      reviewing = true;
-      month = key;
-      photos = list;
-      index = 0;
-      history.clear();
-      drag = Offset.zero;
-      dur = Duration.zero;
+      photos = scope;
+      loadingReview = false;
     });
+  }
+
+  Future<void> _openAll() async {
+    final token = ++_openToken;
+    setState(() {
+      _startReview(null);
+      allOffset = 0;
+      rawLoadedIds.clear();
+      allExhausted = false;
+      loadingMore = false;
+    });
+    await _loadMoreAll(token);
+    if (token != _openToken || !mounted) return;
+    if (photos.isEmpty) {
+      _noPhotosMessage();
+      _backToHome();
+      return;
+    }
+    setState(() => loadingReview = false);
+  }
+
+  /// Carga la siguiente tanda de ~100 fotos del modo "Todas".
+  Future<void> _loadMoreAll(int token) async {
+    final path = allPath;
+    if (path == null || loadingMore || allExhausted) return;
+    loadingMore = true;
+    var added = 0;
+    try {
+      while (!allExhausted && added < _pageSize) {
+        final batch = await path.getAssetListRange(
+          start: allOffset,
+          end: allOffset + _pageSize,
+        );
+        if (token != _openToken) return;
+        allOffset += batch.length;
+        if (batch.length < _pageSize) allExhausted = true;
+        for (final a in batch) {
+          rawLoadedIds.add(a.id);
+          if (kept[a.id] == '') kept[a.id] = _monthKey(a);
+        }
+        final fresh = (includeKept ? batch : batch.where(_isPending)).toList();
+        photos.addAll(fresh);
+        added += fresh.length;
+      }
+    } finally {
+      if (token == _openToken) loadingMore = false;
+    }
+    if (mounted && token == _openToken) setState(() {});
+  }
+
+  void _maybePrefetch() {
+    if (reviewing && month == null && photos.length - index <= _prefetchAt) {
+      _loadMoreAll(_openToken);
+    }
   }
 
   void _backToHome() {
     if (busy) return;
+    _openToken++;
     setState(() {
       reviewing = false;
+      loadingReview = false;
+      loadingMore = false;
       month = null;
       photos = [];
       index = 0;
@@ -214,14 +463,14 @@ class _CleanerPageState extends State<CleanerPage> {
     await Future.delayed(const Duration(milliseconds: 220));
     final asset = photos[index];
     history.add(
-      _Decision(asset, kept.contains(asset.id), toDelete.containsKey(asset.id)),
+      _Decision(asset, kept.containsKey(asset.id), toDelete.containsKey(asset.id)),
     );
     if (delete) {
       kept.remove(asset.id);
       toDelete[asset.id] = asset;
     } else {
       toDelete.remove(asset.id);
-      kept.add(asset.id);
+      kept[asset.id] = _monthKey(asset);
     }
     _saveKept();
     setState(() {
@@ -230,6 +479,7 @@ class _CleanerPageState extends State<CleanerPage> {
       index++;
     });
     busy = false;
+    _maybePrefetch();
   }
 
   void _undo() {
@@ -238,7 +488,7 @@ class _CleanerPageState extends State<CleanerPage> {
     final id = last.asset.id;
     kept.remove(id);
     toDelete.remove(id);
-    if (last.wasKept) kept.add(id);
+    if (last.wasKept) kept[id] = _monthKey(last.asset);
     if (last.wasQueued) toDelete[id] = last.asset;
     _saveKept();
     setState(() {
@@ -252,18 +502,40 @@ class _CleanerPageState extends State<CleanerPage> {
     if (ids.isEmpty) return;
     final deleted = (await PhotoManager.editor.deleteWithIds(ids)).toSet();
     if (deleted.isEmpty) return; // el usuario canceló el diálogo del sistema
+    final deletedAssets =
+        toDelete.values.where((a) => deleted.contains(a.id)).toList();
     final removedBefore =
         photos.take(index).where((a) => deleted.contains(a.id)).length;
+    final rawRemoved = deleted.where(rawLoadedIds.contains).length;
     setState(() {
-      allPhotos.removeWhere((a) => deleted.contains(a.id));
       toDelete.removeWhere((id, _) => deleted.contains(id));
-      kept.removeAll(deleted);
+      for (final id in deleted) {
+        kept.remove(id);
+      }
       photos.removeWhere((a) => deleted.contains(a.id));
       history.removeWhere((d) => deleted.contains(d.asset.id));
       index = (index - removedBefore).clamp(0, photos.length);
-      _regroup();
+      // Ajustes de la carga por páginas y de los meses.
+      allOffset = math.max(0, allOffset - rawRemoved);
+      rawLoadedIds.removeAll(deleted);
+      totalAll = math.max(0, totalAll - deleted.length);
+      for (final list in monthCache.values) {
+        list.removeWhere((a) => deleted.contains(a.id));
+      }
+      for (final a in deletedAssets) {
+        final k = _monthKey(a);
+        final left = (monthCounts[k] ?? 0) - 1;
+        if (left <= 0) {
+          monthCounts.remove(k);
+          monthKeys.remove(k);
+          monthCache.remove(k);
+        } else {
+          monthCounts[k] = left;
+        }
+      }
     });
     _saveKept();
+    _maybePrefetch();
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('${deleted.length} fotos eliminadas')),
@@ -278,6 +550,8 @@ class _CleanerPageState extends State<CleanerPage> {
     final title = !reviewing
         ? 'Swipe Cleaner'
         : (month == null ? 'Todas las fotos' : _monthLabel(month!));
+    final remaining = math.max(0, photos.length - index);
+    final plus = (month == null && !allExhausted) ? '+' : '';
     return PopScope(
       canPop: !reviewing,
       onPopInvokedWithResult: (didPop, _) {
@@ -294,13 +568,10 @@ class _CleanerPageState extends State<CleanerPage> {
           title: Text(title),
           centerTitle: true,
           actions: [
-            if (reviewing && !loading && !denied)
+            if (reviewing && !loading && !denied && !loadingReview)
               Padding(
                 padding: const EdgeInsets.only(right: 16),
-                child: Center(
-                  child:
-                      Text('${math.max(0, photos.length - index)} restantes'),
-                ),
+                child: Center(child: Text('$remaining$plus restantes')),
               ),
           ],
         ),
@@ -341,7 +612,7 @@ class _CleanerPageState extends State<CleanerPage> {
   // ---- Pantalla de inicio: selector Mes a mes / Todas
 
   Widget _homeView() {
-    if (allPhotos.isEmpty) {
+    if (allPath == null || totalAll == 0) {
       return Column(
         children: [
           const Expanded(
@@ -412,45 +683,82 @@ class _CleanerPageState extends State<CleanerPage> {
     );
   }
 
+  String _fotos(int n) => n == 1 ? '1 foto' : '$n fotos';
+
   Widget _monthList() {
+    if (monthsLoading) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    if (monthKeys.isEmpty) {
+      return const Center(child: Text('No hay fotos en la galería'));
+    }
+
+    // Conservadas y marcadas para eliminar por mes, sin abrir los meses.
+    final keptBy = <String, int>{};
+    for (final m in kept.values) {
+      if (m.isNotEmpty) keptBy[m] = (keptBy[m] ?? 0) + 1;
+    }
+    final queuedBy = <String, int>{};
+    for (final a in toDelete.values) {
+      final k = _monthKey(a);
+      queuedBy[k] = (queuedBy[k] ?? 0) + 1;
+    }
+
     return ListView.builder(
       itemCount: monthKeys.length,
       itemBuilder: (context, i) {
         final key = monthKeys[i];
-        final base = groups[key]!;
-        final pending = base.where(_isPending).length;
-        final keptCount = base.where((a) => kept.contains(a.id)).length;
-        final parts = <String>[
-          if (pending > 0) '$pending por revisar' else 'Revisado',
-          if (keptCount > 0) '$keptCount conservadas',
-        ];
+        final cached = monthCache[key];
+        final total = monthCounts[key] ?? 0;
+        final keptCount = keptBy[key] ?? 0;
+        final pending = math.max(0, total - keptCount - (queuedBy[key] ?? 0));
+        final done = pending == 0;
         return ListTile(
           leading: ClipRRect(
             borderRadius: BorderRadius.circular(10),
             child: SizedBox(
               width: 56,
               height: 56,
-              child: AssetEntityImage(
-                base.first,
-                isOriginal: false,
-                thumbnailSize: const ThumbnailSize.square(150),
-                fit: BoxFit.cover,
-              ),
+              child: (cached != null && cached.isNotEmpty)
+                  ? AssetEntityImage(
+                      cached.first,
+                      isOriginal: false,
+                      thumbnailSize: const ThumbnailSize.square(150),
+                      fit: BoxFit.cover,
+                    )
+                  : const ColoredBox(
+                      color: Colors.white10,
+                      child: Icon(Icons.calendar_month),
+                    ),
             ),
           ),
           title: Text(_monthLabel(key)),
-          subtitle: Text(parts.join(' · ')),
-          trailing: pending == 0
-              ? const Icon(Icons.check_circle, color: Colors.greenAccent)
-              : const Icon(Icons.chevron_right),
-          onTap: () => _open(key),
+          subtitle: Text(
+            done
+                ? 'Revisado · ${_fotos(total)}'
+                : '$pending por revisar de $total',
+          ),
+          trailing: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (keptCount > 0) ...[
+                const Icon(Icons.favorite, size: 16, color: Colors.greenAccent),
+                const SizedBox(width: 4),
+                Text('$keptCount'),
+                const SizedBox(width: 10),
+              ],
+              done
+                  ? const Icon(Icons.check_circle, color: Colors.greenAccent)
+                  : const Icon(Icons.chevron_right),
+            ],
+          ),
+          onTap: () => _openMonth(key),
         );
       },
     );
   }
 
   Widget _allPanel() {
-    final count = _scope(null).length;
     return Center(
       child: Padding(
         padding: const EdgeInsets.all(32),
@@ -464,14 +772,19 @@ class _CleanerPageState extends State<CleanerPage> {
               'Recorre toda tu galería, de la más reciente a la más antigua.',
               textAlign: TextAlign.center,
             ),
+            const SizedBox(height: 8),
+            Text(
+              '$totalAll fotos en la galería',
+              style: const TextStyle(color: Colors.white54),
+            ),
             const SizedBox(height: 24),
             FilledButton.icon(
               style: FilledButton.styleFrom(
                 minimumSize: const Size(220, 52),
               ),
-              onPressed: () => _open(null),
+              onPressed: _openAll,
               icon: const Icon(Icons.swipe),
-              label: Text('Revisar $count fotos'),
+              label: const Text('Empezar a revisar'),
             ),
           ],
         ),
@@ -498,26 +811,36 @@ class _CleanerPageState extends State<CleanerPage> {
   // ---- Pantalla de swipe
 
   Widget _swipeView() {
+    if (loadingReview) return const Center(child: CircularProgressIndicator());
     final finished = index >= photos.length;
+    // En "Todas" puede que se estén cargando más fotos.
+    final waiting = finished && month == null && !allExhausted;
+    if (waiting && !loadingMore) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _loadMoreAll(_openToken);
+      });
+    }
     return Column(
       children: [
         Expanded(
-          child: finished
-              ? _finishedView()
-              : Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
-                  child: Stack(
-                    alignment: Alignment.center,
-                    children: [
-                      if (index + 1 < photos.length)
-                        Transform.scale(
-                          scale: 0.94,
-                          child: _photoCard(photos[index + 1]),
-                        ),
-                      _topCard(photos[index]),
-                    ],
-                  ),
-                ),
+          child: waiting
+              ? const Center(child: CircularProgressIndicator())
+              : finished
+                  ? _finishedView()
+                  : Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+                      child: Stack(
+                        alignment: Alignment.center,
+                        children: [
+                          if (index + 1 < photos.length)
+                            Transform.scale(
+                              scale: 0.94,
+                              child: _photoCard(photos[index + 1]),
+                            ),
+                          _topCard(photos[index]),
+                        ],
+                      ),
+                    ),
         ),
         _deleteBar(),
         Padding(
@@ -629,7 +952,9 @@ class _CleanerPageState extends State<CleanerPage> {
 
   /// Etiqueta que indica el estado previo de la foto (solo si ya se revisó).
   Widget? _statusBadge(AssetEntity a) {
-    if (kept.contains(a.id)) return _chip('Conservada', Colors.greenAccent);
+    if (kept.containsKey(a.id)) {
+      return _chip('Conservada', Colors.greenAccent);
+    }
     if (toDelete.containsKey(a.id)) {
       return _chip('Marcada para eliminar', Colors.redAccent);
     }

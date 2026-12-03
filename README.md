@@ -16,6 +16,11 @@ En la parte de arriba de la pantalla de inicio hay dos botones: **Mes a mes** y 
 1. **Mes a mes**: eliges un mes de la lista (con miniatura y fotos pendientes) y revisas solo las de ese mes, una a una. No hay ningún botón para borrar un mes entero.
 2. **Todas**: recorres tu galería completa, de la más reciente a la más antigua.
 
+Para que la app abra rápido aunque tengas miles de fotos, no carga toda la galería de golpe:
+
+- En **Mes a mes**, las fotos de un mes se cargan cuando entras en él.
+- En **Todas**, las fotos se cargan de 100 en 100 y, cuando te quedan 50 por revisar, se cargan las 100 siguientes.
+
 ## Cambiar de opinión
 
 Con el interruptor **"Incluir fotos ya revisadas"** puedes volver a revisar fotos que ya habías decidido, tanto en el modo "todas" como en cualquier mes:
@@ -34,7 +39,13 @@ El botón de deshacer recupera la última decisión dentro de la revisión en cu
 
 ## Memoria de lo que conservas
 
-Las fotos que marcas como "conservar" se recuerdan en el dispositivo, así que no vuelven a aparecer como pendientes la próxima vez que abras la app (salvo que actives "Incluir fotos ya revisadas").
+La app recuerda en el dispositivo las fotos que conservas y de qué mes es cada una. Gracias a eso, en la lista de **Mes a mes** puedes ver sin entrar en ningún mes:
+
+- cuántas fotos has conservado de cada uno (❤ 12),
+- cuántas te quedan por revisar,
+- y un ✓ en los meses que ya has revisado por completo.
+
+Las fotos conservadas no vuelven a aparecer como pendientes la próxima vez que abras la app (salvo que actives "Incluir fotos ya revisadas").
 
 ## Permisos y privacidad
 
