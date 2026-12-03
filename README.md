@@ -11,10 +11,10 @@ Aplicación móvil para limpiar la galería de fotos del teléfono de forma ráp
 
 ## Dos formas de revisar
 
-Desde la pantalla de inicio puedes elegir:
+En la parte de arriba de la pantalla de inicio hay dos botones: **Mes a mes** y **Todas**. El modo elegido aparece destacado y el otro queda apagado.
 
-1. **Revisar todas las fotos**: recorres tu galería completa, de la más reciente a la más antigua.
-2. **Revisar mes a mes**: eliges un mes de la lista (con miniatura y fotos pendientes) y revisas solo las de ese mes, una a una. No hay ningún botón para borrar un mes entero.
+1. **Mes a mes**: eliges un mes de la lista (con miniatura y fotos pendientes) y revisas solo las de ese mes, una a una. No hay ningún botón para borrar un mes entero.
+2. **Todas**: recorres tu galería completa, de la más reciente a la más antigua.
 
 ## Cambiar de opinión
 

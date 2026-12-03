@@ -78,6 +78,7 @@ class _CleanerPageState extends State<CleanerPage> {
   final Set<String> kept = {}; // fotos conservadas
   final Map<String, AssetEntity> toDelete = {}; // marcadas para eliminar
   bool includeKept = false; // incluir fotos ya revisadas al empezar una revisión
+  bool byMonth = true; // modo de la pantalla de inicio: mes a mes o todas
 
   // Estado de la revisión en curso.
   bool reviewing = false;
@@ -337,7 +338,7 @@ class _CleanerPageState extends State<CleanerPage> {
     );
   }
 
-  // ---- Pantalla de inicio: todas las fotos o un mes
+  // ---- Pantalla de inicio: selector Mes a mes / Todas
 
   Widget _homeView() {
     if (allPhotos.isEmpty) {
@@ -350,83 +351,130 @@ class _CleanerPageState extends State<CleanerPage> {
         ],
       );
     }
-    final count = _scope(null).length;
     return Column(
       children: [
-        Expanded(
-          child: ListView.builder(
-            itemCount: monthKeys.length + 1,
-            itemBuilder: (context, i) {
-              if (i == 0) return _homeHeader(count);
-              final key = monthKeys[i - 1];
-              final base = groups[key]!;
-              final pending = base.where(_isPending).length;
-              final keptCount = base.where((a) => kept.contains(a.id)).length;
-              final parts = <String>[
-                if (pending > 0) '$pending por revisar' else 'Revisado',
-                if (keptCount > 0) '$keptCount conservadas',
-              ];
-              return ListTile(
-                leading: ClipRRect(
-                  borderRadius: BorderRadius.circular(10),
-                  child: SizedBox(
-                    width: 56,
-                    height: 56,
-                    child: AssetEntityImage(
-                      base.first,
-                      isOriginal: false,
-                      thumbnailSize: const ThumbnailSize.square(150),
-                      fit: BoxFit.cover,
-                    ),
-                  ),
-                ),
-                title: Text(_monthLabel(key)),
-                subtitle: Text(parts.join(' · ')),
-                trailing: pending == 0
-                    ? const Icon(Icons.check_circle, color: Colors.greenAccent)
-                    : const Icon(Icons.chevron_right),
-                onTap: () => _open(key),
-              );
-            },
+        _modeToggle(),
+        SwitchListTile(
+          contentPadding: const EdgeInsets.symmetric(horizontal: 20),
+          title: const Text('Incluir fotos ya revisadas'),
+          subtitle: const Text(
+            'Para volver a ver las que conservaste y cambiar de opinión',
           ),
+          value: includeKept,
+          onChanged: (v) => setState(() => includeKept = v),
         ),
+        Expanded(child: byMonth ? _monthList() : _allPanel()),
         _deleteBar(),
         const SizedBox(height: 8),
       ],
     );
   }
 
-  Widget _homeHeader(int count) {
+  /// Dos botones: el modo activo va destacado y el otro apagado.
+  Widget _modeToggle() {
+    Widget option(String label, bool selected, VoidCallback onTap) {
+      return Expanded(
+        child: selected
+            ? FilledButton(
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size.fromHeight(46),
+                ),
+                onPressed: onTap,
+                child: Text(label),
+              )
+            : TextButton(
+                style: TextButton.styleFrom(
+                  minimumSize: const Size.fromHeight(46),
+                  foregroundColor: Colors.white38,
+                ),
+                onPressed: onTap,
+                child: Text(label),
+              ),
+      );
+    }
+
     return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          FilledButton.icon(
-            style: FilledButton.styleFrom(
-              minimumSize: const Size.fromHeight(52),
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+      child: Container(
+        padding: const EdgeInsets.all(4),
+        decoration: BoxDecoration(
+          color: Colors.white10,
+          borderRadius: BorderRadius.circular(30),
+        ),
+        child: Row(
+          children: [
+            option('Mes a mes', byMonth, () => setState(() => byMonth = true)),
+            const SizedBox(width: 4),
+            option('Todas', !byMonth, () => setState(() => byMonth = false)),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _monthList() {
+    return ListView.builder(
+      itemCount: monthKeys.length,
+      itemBuilder: (context, i) {
+        final key = monthKeys[i];
+        final base = groups[key]!;
+        final pending = base.where(_isPending).length;
+        final keptCount = base.where((a) => kept.contains(a.id)).length;
+        final parts = <String>[
+          if (pending > 0) '$pending por revisar' else 'Revisado',
+          if (keptCount > 0) '$keptCount conservadas',
+        ];
+        return ListTile(
+          leading: ClipRRect(
+            borderRadius: BorderRadius.circular(10),
+            child: SizedBox(
+              width: 56,
+              height: 56,
+              child: AssetEntityImage(
+                base.first,
+                isOriginal: false,
+                thumbnailSize: const ThumbnailSize.square(150),
+                fit: BoxFit.cover,
+              ),
             ),
-            onPressed: () => _open(null),
-            icon: const Icon(Icons.swipe),
-            label: Text('Revisar todas las fotos ($count)'),
           ),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('Incluir fotos ya revisadas'),
-            subtitle: const Text(
-              'Para volver a ver las que conservaste y cambiar de opinión',
+          title: Text(_monthLabel(key)),
+          subtitle: Text(parts.join(' · ')),
+          trailing: pending == 0
+              ? const Icon(Icons.check_circle, color: Colors.greenAccent)
+              : const Icon(Icons.chevron_right),
+          onTap: () => _open(key),
+        );
+      },
+    );
+  }
+
+  Widget _allPanel() {
+    final count = _scope(null).length;
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(32),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(Icons.photo_library_outlined,
+                size: 64, color: Colors.white38),
+            const SizedBox(height: 16),
+            const Text(
+              'Recorre toda tu galería, de la más reciente a la más antigua.',
+              textAlign: TextAlign.center,
             ),
-            value: includeKept,
-            onChanged: (v) => setState(() => includeKept = v),
-          ),
-          Padding(
-            padding: const EdgeInsets.only(top: 4, bottom: 4),
-            child: Text(
-              'O elige un mes',
-              style: Theme.of(context).textTheme.titleSmall,
+            const SizedBox(height: 24),
+            FilledButton.icon(
+              style: FilledButton.styleFrom(
+                minimumSize: const Size(220, 52),
+              ),
+              onPressed: () => _open(null),
+              icon: const Icon(Icons.swipe),
+              label: Text('Revisar $count fotos'),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
